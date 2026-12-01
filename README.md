@@ -52,6 +52,10 @@ concurrently. Each run uses its own zoom/resolution output folder and atlas
 description. For each minimum and maximum field, the macro selects 0.5 with the
 original `0` keystroke, then presses Up 0, 1, 2, 3, or 4 times for target
 resolutions 0.5, 1, 2, 4, or 8.
+After all five outputs become bound, the script waits 10 seconds, closes the IMC
+windows with File → Exit, then sends Tab and Space to discard each save prompt before consolidating
+the AT5 files. The consolidated folder is named after the route and hash, without
+the leading `M=` prefix used in the IMC Atlas Description.
 
 If `python` or `python3` resolves outside `.venv`, verify the environment with:
 

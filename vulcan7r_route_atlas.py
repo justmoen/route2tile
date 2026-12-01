@@ -1,5 +1,6 @@
 import argparse
 from collections import deque
+import filecmp
 import hashlib
 import json
 import math
@@ -802,11 +803,11 @@ def sync_shared_imc_folder(mac_input_dir):
 def automate_imc_in_wine(imc_exe_path, mac_input_dir, atlas_name):
     if not os.path.exists(imc_exe_path):
         print(f"IMC not found at: {imc_exe_path}")
-        return
+        return False
 
     if not check_keystroke_permission():
         print("IMC was not launched because macOS denied keystroke access.")
-        return
+        return False
 
     sync_shared_imc_folder(mac_input_dir)
     wine_input_path = to_wine_z_path(SHARED_IMC_DIR)
@@ -850,6 +851,7 @@ def automate_imc_in_wine(imc_exe_path, mac_input_dir, atlas_name):
         f"Launching {len(IMC_RESOLUTIONS)} separate IMC builds "
         f"for zoom/resolution pairs {', '.join(f'{zoom}/{resolution}' for zoom, resolution in IMC_RESOLUTIONS)}."
     )
+    builds_started = 0
 
     for zoom_level, resolution in IMC_RESOLUTIONS:
         resolution_folder = resolution.replace(".", "p")
@@ -957,6 +959,7 @@ def automate_imc_in_wine(imc_exe_path, mac_input_dir, atlas_name):
 
         try:
             subprocess.run(["/usr/bin/osascript", "-e", applescript], check=True)
+            builds_started += 1
             print(
                 f"Zoom {zoom_level}, resolution {resolution}: "
                 "automated IMC configuration sent."
@@ -969,6 +972,164 @@ def automate_imc_in_wine(imc_exe_path, mac_input_dir, atlas_name):
             print("  Add/enable Terminal or Visual Studio Code")
             print("  Privacy & Security -> Automation -> System Events")
             print("Then fully quit and reopen the terminal app.")
+
+    return builds_started == len(IMC_RESOLUTIONS)
+
+
+def wait_and_merge_imc_outputs(atlas_name, poll_seconds=30):
+    """Wait for all IMC jobs to bind, combine their AT5 files, and name the result."""
+    expected_outputs = {
+        zoom: os.path.join(
+            AT5_OUTPUT_DIR,
+            f"IMC_Zoom_{zoom}_Resolution_{resolution.replace('.', 'p')}",
+        )
+        for zoom, resolution in IMC_RESOLUTIONS
+    }
+    bound_dirs = {}
+    last_states = {}
+
+    while len(bound_dirs) < len(expected_outputs):
+        for zoom, zoom_dir in expected_outputs.items():
+            if zoom in bound_dirs:
+                continue
+
+            unbound_path = os.path.join(zoom_dir, "UnboundAT5s")
+            bound_path = os.path.join(zoom_dir, "BoundAT5s")
+            if os.path.isdir(bound_path):
+                has_files = any(
+                    os.path.isfile(os.path.join(root, filename))
+                    for root, _, filenames in os.walk(bound_path)
+                    for filename in filenames
+                )
+                state = "BoundAT5s ready" if has_files else "BoundAT5s empty"
+                if has_files:
+                    bound_dirs[zoom] = bound_path
+            elif os.path.isdir(unbound_path):
+                state = "UnboundAT5s (building)"
+            elif os.path.isdir(zoom_dir):
+                state = "waiting for UnboundAT5s"
+            else:
+                state = "waiting for IMC output folder"
+
+            if last_states.get(zoom) != state:
+                print(f"Zoom {zoom}: {state}.")
+                last_states[zoom] = state
+
+        if len(bound_dirs) < len(expected_outputs):
+            time.sleep(poll_seconds)
+
+    print("All BoundAT5s folders found; waiting 10 seconds before closing IMC.")
+    time.sleep(10)
+    close_imc_instances()
+
+    staging_dir = os.path.join(AT5_OUTPUT_DIR, "BoundAT5s")
+    final_folder_name = re.sub(r"^M=", "", atlas_name)
+    final_dir = os.path.join(AT5_OUTPUT_DIR, final_folder_name)
+    if os.path.exists(staging_dir):
+        raise FileExistsError(
+            f"Cannot consolidate IMC output because staging folder exists: {staging_dir}"
+        )
+    if os.path.exists(final_dir):
+        raise FileExistsError(
+            f"Cannot rename consolidated IMC output because destination exists: {final_dir}"
+        )
+
+    # Check for conflicting filenames before moving or deleting any zoom folders.
+    source_files = []
+    destination_sources = {}
+    for zoom, bound_path in bound_dirs.items():
+        for root, _, filenames in os.walk(bound_path):
+            for filename in filenames:
+                source_path = os.path.join(root, filename)
+                relative_path = os.path.relpath(source_path, bound_path)
+                previous = destination_sources.get(relative_path)
+                if previous and not filecmp.cmp(previous, source_path, shallow=False):
+                    raise FileExistsError(
+                        f"Different IMC builds produced the same output path: {relative_path}"
+                    )
+                if previous is None:
+                    destination_sources[relative_path] = source_path
+                source_files.append((zoom, source_path, relative_path, previous is not None))
+
+    if not source_files:
+        raise RuntimeError("IMC reported BoundAT5s folders, but no output files were found.")
+
+    os.makedirs(staging_dir)
+    for _, source_path, relative_path, duplicate in source_files:
+        if duplicate:
+            continue
+        destination_path = os.path.join(staging_dir, relative_path)
+        os.makedirs(os.path.dirname(destination_path), exist_ok=True)
+        shutil.move(source_path, destination_path)
+
+    for zoom_dir in expected_outputs.values():
+        shutil.rmtree(zoom_dir)
+
+    os.rename(staging_dir, final_dir)
+    print(f"Consolidated IMC AT5 output: {final_dir}")
+
+
+def close_imc_instances():
+    """Close each visible IMC window and discard its save prompt."""
+    applescript = f'''
+    tell application "System Events"
+        set closedCount to 0
+        repeat with closeAttempt from 1 to {max(5, len(IMC_RESOLUTIONS) * 2)}
+            set targetProcess to missing value
+            set targetWindow to missing value
+            repeat with p in (every process whose background only is false)
+                try
+                    repeat with w in (every window of p)
+                        if name of w contains "Insight Map Creator" then
+                            set targetProcess to p
+                            set targetWindow to w
+                            exit repeat
+                        end if
+                    end repeat
+                end try
+                if targetWindow is not missing value then exit repeat
+            end repeat
+
+            if targetWindow is missing value then exit repeat
+            set frontmost of targetProcess to true
+            perform action "AXRaise" of targetWindow
+            delay 0.5
+            key down option
+            keystroke "f"
+            delay 0.5
+            keystroke "x"
+            key up option
+            delay 1.0
+            keystroke tab
+            delay 0.5
+            keystroke space
+            delay 1.0
+            set closedCount to closedCount + 1
+        end repeat
+
+        set remainingCount to 0
+        repeat with p in (every process whose background only is false)
+            try
+                repeat with w in (every window of p)
+                    if name of w contains "Insight Map Creator" then
+                        set remainingCount to remainingCount + 1
+                    end if
+                end repeat
+            end try
+        end repeat
+        if remainingCount > 0 then
+            error "Some Insight Map Creator windows could not be closed."
+        end if
+        return closedCount
+    end tell
+    '''
+    result = subprocess.run(
+        ["/usr/bin/osascript", "-e", applescript],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    print(f"Closed {result.stdout.strip() or 'all'} IMC window(s).")
 
 
 # ==============================================================================
@@ -1094,7 +1255,11 @@ def process_route_atlas(corridor_poly, chosen_name, input_path):
             base_zoom=TARGET_ZOOM,
             min_zoom=min(ATLAS_ZOOM_LEVELS),
         )
-        automate_imc_in_wine(WINE_IMC_PATH, OUTPUT_DIR, dynamic_atlas_name)
+        builds_started = automate_imc_in_wine(
+            WINE_IMC_PATH, OUTPUT_DIR, dynamic_atlas_name
+        )
+        if builds_started:
+            wait_and_merge_imc_outputs(dynamic_atlas_name)
     else:
         print("No land or reef tiles detected along this route; skipping IMC and MBTiles build.")
 
