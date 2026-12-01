@@ -45,6 +45,13 @@ Atlas output is configured for zoom levels 16, 17, and 18, with project and AT5 
 targeted to `~/Downloads`.
 IMC GeoTIFF input is staged in `~/route2tile_shared/imc_input_geotiffs`, which is
 accessible to macOS and mirrored into the Wineskin `C:\imc_input_geotiffs` folder.
+For each processed route, the script opens five separate Insight Map Creator
+instances for Web Zoom 14 through 18, using IMC resolutions 8, 4, 2, 1, and 0.5.
+It starts each build before launching the next instance, so the builds run
+concurrently. Each run uses its own zoom/resolution output folder and atlas
+description. For each minimum and maximum field, the macro selects 0.5 with the
+original `0` keystroke, then presses Up 0, 1, 2, 3, or 4 times for target
+resolutions 0.5, 1, 2, 4, or 8.
 
 If `python` or `python3` resolves outside `.venv`, verify the environment with:
 

@@ -6,6 +6,7 @@ import math
 import os
 import re
 import shutil
+import sqlite3
 import struct
 import subprocess
 import time
@@ -37,6 +38,13 @@ WINE_IMC_PATH = os.path.expanduser(
 
 TARGET_ZOOM = 16  # Ideal detail-to-size balance for Vulcan 7R (800x480)
 ATLAS_ZOOM_LEVELS = (14, 15, 16, 17, 18)
+IMC_RESOLUTIONS = (
+    (14, "8"),
+    (15, "4"),
+    (16, "2"),
+    (17, "1"),
+    (18, "0.5"),
+)
 AT5_OUTPUT_DIR = os.path.expanduser("~/Downloads")
 OPEN_WATER_BUFFER_NM = 0.5  # Narrow corridor in deep open water
 COASTAL_BUFFER_NM = 1.5  # Wider corridor when near land or reefs
@@ -119,40 +127,41 @@ def has_land_or_obstacle(img):
 
     return False
 
+
 def score_source_quality(img):
-  """Scores coastal/underwater clarity while penalizing fog, glare, and turbid runoff."""
-  if img is None:
-    return -1.0
+    """Scores coastal/underwater clarity while penalizing fog, glare, and turbid runoff."""
+    if img is None:
+        return -1.0
 
-  hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
-  h, s, v = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+    h, s, v = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
 
-  # 1. Dense cloud / bright sun glare mask
-  cloud_mask = (s < 35) & (v > 215)
-  cloud_ratio = np.mean(cloud_mask)
-  if cloud_ratio > 0.20:
-    return 0.0
+    # 1. Dense cloud / bright sun glare mask
+    cloud_mask = (s < 35) & (v > 215)
+    cloud_ratio = np.mean(cloud_mask)
+    if cloud_ratio > 0.20:
+        return 0.0
 
-  # 2. Thin fog / coastal haze mask (low saturation, medium-high brightness)
-  haze_mask = (s < 45) & (v > 145) & (v <= 215)
-  haze_ratio = np.mean(haze_mask)
-  if haze_ratio > 0.35:
-    return 0.0
+    # 2. Thin fog / coastal haze mask (low saturation, medium-high brightness)
+    haze_mask = (s < 45) & (v > 145) & (v <= 215)
+    haze_ratio = np.mean(haze_mask)
+    if haze_ratio > 0.35:
+        return 0.0
 
-  # 3. Dark channel prior (standard dehazing metric: foggy pixels have high min(B,G,R))
-  min_channel = np.min(img, axis=2)
-  haze_intensity = np.mean(min_channel) / 255.0  # Higher = hazier/milkier
+    # 3. Dark channel prior (standard dehazing metric: foggy pixels have high min(B,G,R))
+    min_channel = np.min(img, axis=2)
+    haze_intensity = np.mean(min_channel) / 255.0  # Higher = hazier/milkier
 
-  # 4. Sharpness & tonal contrast (fog crushes standard deviation)
-  gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-  sharpness = cv2.Laplacian(gray, cv2.CV_64F).var()
-  contrast = np.std(gray) / 128.0  # Normalized contrast; foggy tiles have low std
+    # 4. Sharpness & tonal contrast (fog crushes standard deviation)
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    sharpness = cv2.Laplacian(gray, cv2.CV_64F).var()
+    contrast = np.std(gray) / 128.0  # Normalized contrast; foggy tiles have low std
 
-  # Penalize haze heavily using exponential decay on dark-channel brightness
-  haze_penalty = np.exp(-3.5 * haze_intensity)
-  clean_ratio = max(0.0, 1.0 - (cloud_ratio * 2.0 + haze_ratio * 1.2))
+    # Penalize haze heavily using exponential decay on dark-channel brightness
+    haze_penalty = np.exp(-3.5 * haze_intensity)
+    clean_ratio = max(0.0, 1.0 - (cloud_ratio * 2.0 + haze_ratio * 1.2))
 
-  return sharpness * contrast * haze_penalty * clean_ratio
+    return sharpness * contrast * haze_penalty * clean_ratio
 
 
 # ==============================================================================
@@ -610,15 +619,113 @@ def format_eta(seconds):
 
 
 # ==============================================================================
-# 4. MACOS APPLESCRIPT AUTOMATION FOR INSIGHT MAP CREATOR IN WINE
+# 4. PARALLEL MBTILES EXPORT (SQLITE XYZ -> TMS + OVERVIEW PYRAMIDS)
+# ==============================================================================
+def export_mbtiles_parallel(
+    tif_dir,
+    output_mbtiles_path,
+    atlas_name,
+    base_zoom=16,
+    min_zoom=14,
+    jpeg_quality=80,
+):
+    """Builds an MBTiles database from the winning GeoTIFFs and generates lower zoom overviews."""
+    tif_files = [f for f in os.listdir(tif_dir) if f.lower().endswith(".tif")]
+    if not tif_files:
+        return
+
+    if os.path.exists(output_mbtiles_path):
+        os.remove(output_mbtiles_path)
+
+    tile_images = {}
+    min_lon, min_lat, max_lon, max_lat = 180.0, 90.0, -180.0, -90.0
+
+    for fname in tif_files:
+        parts = os.path.splitext(fname)[0].split("_")
+        if len(parts) != 4:
+            continue
+        z, x, y = int(parts[1]), int(parts[2]), int(parts[3])
+        img = cv2.imread(os.path.join(tif_dir, fname), cv2.IMREAD_COLOR)
+        if img is None:
+            continue
+
+        tile_images[(z, x, y)] = img
+        b = mercantile.bounds(x, y, z)
+        min_lon, min_lat = min(min_lon, b.west), min(min_lat, b.south)
+        max_lon, max_lat = max(max_lon, b.east), max(max_lat, b.north)
+
+    if not tile_images:
+        return
+
+    # Generate lower zoom levels (e.g., Z15, Z14) by stitching 2x2 child tiles
+    for z in range(base_zoom - 1, min_zoom - 1, -1):
+        parent_coords = {(x // 2, y // 2) for (tz, x, y) in tile_images if tz == z + 1}
+        for px, py in parent_coords:
+            canvas = np.zeros((512, 512, 3), dtype=np.uint8)
+            has_data = False
+            for dx in (0, 1):
+                for dy in (0, 1):
+                    child = tile_images.get((z + 1, px * 2 + dx, py * 2 + dy))
+                    if child is not None:
+                        resized_child = cv2.resize(child, (256, 256), interpolation=cv2.INTER_AREA)
+                        canvas[dy * 256 : (dy + 1) * 256, dx * 256 : (dx + 1) * 256] = resized_child
+                        has_data = True
+            if has_data:
+                tile_images[(z, px, py)] = cv2.resize(canvas, (256, 256), interpolation=cv2.INTER_AREA)
+
+    conn = sqlite3.connect(output_mbtiles_path)
+    cur = conn.cursor()
+    cur.execute("CREATE TABLE metadata (name TEXT, value TEXT);")
+    cur.execute(
+        "CREATE TABLE tiles (zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER, tile_data BLOB);"
+    )
+    cur.execute(
+        "CREATE UNIQUE INDEX tile_index ON tiles (zoom_level, tile_column, tile_row);"
+    )
+
+    center_lon = (min_lon + max_lon) / 2.0
+    center_lat = (min_lat + max_lat) / 2.0
+    metadata = [
+        ("name", atlas_name),
+        ("type", "overlay"),
+        ("version", "1.1"),
+        ("description", f"Generated in parallel with AT5 for {atlas_name}"),
+        ("format", "jpg"),
+        ("bounds", f"{min_lon:.6f},{min_lat:.6f},{max_lon:.6f},{max_lat:.6f}"),
+        ("center", f"{center_lon:.6f},{center_lat:.6f},{base_zoom}"),
+        ("minzoom", str(min_zoom)),
+        ("maxzoom", str(base_zoom)),
+    ]
+    cur.executemany("INSERT INTO metadata (name, value) VALUES (?, ?);", metadata)
+
+    encode_params = [int(cv2.IMWRITE_JPEG_QUALITY), jpeg_quality]
+    for (z, x, y), img in tile_images.items():
+        # MBTiles uses TMS Y-axis (flipped vertically compared to XYZ)
+        tms_y = (1 << z) - 1 - y
+        ok, buf = cv2.imencode(".jpg", img, encode_params)
+        if ok:
+            cur.execute(
+                "INSERT INTO tiles (zoom_level, tile_column, tile_row, tile_data) VALUES (?, ?, ?, ?);",
+                (z, x, tms_y, buf.tobytes()),
+            )
+
+    conn.commit()
+    conn.close()
+    print(f"  - Exported MBTiles archive: {output_mbtiles_path} ({len(tile_images)} total tiles)")
+
+
+# ==============================================================================
+# 5. MACOS APPLESCRIPT AUTOMATION FOR INSIGHT MAP CREATOR IN WINE
 # ==============================================================================
 def to_wine_z_path(mac_path):
     r"""Converts a macOS POSIX path to Wine's Z:\ Windows path format."""
     win_slashes = mac_path.replace("/", "\\")
     return f"Z:{win_slashes}"
 
+
 def to_z_path(mac_path):
     return f"Z:{mac_path}/"
+
 
 def make_atlas_description(chosen_name, input_path):
     route_name = re.sub(r"^\[(?:Route|Track)\]\s*", "", chosen_name).strip()
@@ -639,6 +746,14 @@ def make_atlas_description(chosen_name, input_path):
 
 def escape_applescript_string(value):
     return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def applescript_select_resolution_from_baseline(fallback_up_steps):
+    navigation = [
+        "        key code 126\n        delay 0.15"
+        for _ in range(fallback_up_steps)
+    ]
+    return "\n".join(['        keystroke "0"', "        delay 0.2", *navigation])
 
 
 def check_keystroke_permission():
@@ -729,21 +844,40 @@ def automate_imc_in_wine(imc_exe_path, mac_input_dir, atlas_name):
 
         wine_input_path = "M:\\"
 
-    print(f"Launching IMC in Wine with input path: {wine_input_path}")
-    if imc_exe_path.lower().endswith(".app"):
-        subprocess.Popen(["open", "-n", "-a", imc_exe_path])
-    else:
-        subprocess.Popen(["wine", imc_exe_path])
-
-    time.sleep(6)
-
-    atlas_name = escape_applescript_string(atlas_name)
     wine_input_path = escape_applescript_string(wine_input_path)
     os.makedirs(AT5_OUTPUT_DIR, exist_ok=True)
-    save_work_directory = escape_applescript_string(
-        to_z_path(AT5_OUTPUT_DIR)
+    print(
+        f"Launching {len(IMC_RESOLUTIONS)} separate IMC builds "
+        f"for zoom/resolution pairs {', '.join(f'{zoom}/{resolution}' for zoom, resolution in IMC_RESOLUTIONS)}."
     )
-    applescript = f"""
+
+    for zoom_level, resolution in IMC_RESOLUTIONS:
+        resolution_folder = resolution.replace(".", "p")
+        fallback_up_steps = {"0.5": 0, "1": 1, "2": 2, "4": 3, "8": 4}[resolution]
+        resolution_atlas_name = escape_applescript_string(
+            f"{atlas_name}_Z{zoom_level}_R{resolution}"
+        )
+        resolution_output_dir = os.path.join(
+            AT5_OUTPUT_DIR, f"IMC_Zoom_{zoom_level}_Resolution_{resolution_folder}"
+        )
+        os.makedirs(resolution_output_dir, exist_ok=True)
+        save_work_directory = escape_applescript_string(
+            to_z_path(resolution_output_dir)
+        )
+
+        print(
+            f"Launching IMC instance for zoom {zoom_level}, "
+            f"resolution {resolution}."
+        )
+        if imc_exe_path.lower().endswith(".app"):
+            # -n asks Launch Services for a new app process, even when IMC is open.
+            subprocess.Popen(["open", "-n", "-a", imc_exe_path])
+        else:
+            subprocess.Popen(["wine", imc_exe_path])
+
+        time.sleep(6)
+
+        applescript = f"""
     tell application "System Events"
         delay 1.0
         repeat with p in (every process whose background only is false)
@@ -779,7 +913,7 @@ def automate_imc_in_wine(imc_exe_path, mac_input_dir, atlas_name):
         keystroke tab
         keystroke return
         delay 0.4
-        keystroke "{atlas_name}"
+        keystroke "{resolution_atlas_name}"
         delay 0.2
         key code 53
         delay 0.6
@@ -802,11 +936,11 @@ def automate_imc_in_wine(imc_exe_path, mac_input_dir, atlas_name):
         keystroke tab
         keystroke tab
         keystroke tab
-        keystroke "0"
+{applescript_select_resolution_from_baseline(fallback_up_steps)}
         delay 0.4
         keystroke tab
         delay 0.4
-        keystroke "3"
+{applescript_select_resolution_from_baseline(fallback_up_steps)}
         delay 0.4
 
         -- Select Downloads as the work directory.
@@ -821,16 +955,20 @@ def automate_imc_in_wine(imc_exe_path, mac_input_dir, atlas_name):
     end tell
     """
 
-    try:
-        subprocess.run(["/usr/bin/osascript", "-e", applescript], check=True)
-        print("Automated IMC configuration and Build trigger sent.")
-    except subprocess.CalledProcessError as e:
-        print(f"AppleScript automation encountered an issue: {e}")
-        print("Enable keystroke control for osascript in System Settings:")
-        print("  Privacy & Security -> Accessibility")
-        print("  Add/enable Terminal or Visual Studio Code")
-        print("  Privacy & Security -> Automation -> System Events")
-        print("Then fully quit and reopen the terminal app.")
+        try:
+            subprocess.run(["/usr/bin/osascript", "-e", applescript], check=True)
+            print(
+                f"Zoom {zoom_level}, resolution {resolution}: "
+                "automated IMC configuration sent."
+            )
+            time.sleep(3)
+        except subprocess.CalledProcessError as e:
+            print(f"Resolution {resolution}: AppleScript automation failed: {e}")
+            print("Enable keystroke control for osascript in System Settings:")
+            print("  Privacy & Security -> Accessibility")
+            print("  Add/enable Terminal or Visual Studio Code")
+            print("  Privacy & Security -> Automation -> System Events")
+            print("Then fully quit and reopen the terminal app.")
 
 
 # ==============================================================================
@@ -944,14 +1082,26 @@ def process_route_atlas(corridor_poly, chosen_name, input_path):
         print(f"      {source_name}: {count}")
 
     if kept_count > 0:
+        os.makedirs(AT5_OUTPUT_DIR, exist_ok=True)
+        safe_mbtiles_name = re.sub(
+            r"[^A-Za-z0-9_.-]+", "_", dynamic_atlas_name.replace("M=", "")
+        )
+        mbtiles_path = os.path.join(AT5_OUTPUT_DIR, f"{safe_mbtiles_name}.mbtiles")
+        export_mbtiles_parallel(
+            OUTPUT_DIR,
+            mbtiles_path,
+            dynamic_atlas_name,
+            base_zoom=TARGET_ZOOM,
+            min_zoom=min(ATLAS_ZOOM_LEVELS),
+        )
         automate_imc_in_wine(WINE_IMC_PATH, OUTPUT_DIR, dynamic_atlas_name)
     else:
-        print("No land or reef tiles detected along this route; skipping IMC build.")
+        print("No land or reef tiles detected along this route; skipping IMC and MBTiles build.")
 
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Build B&G Vulcan 7R satellite imagery overlays from a .usr or .gpx route file."
+        description="Build B&G Vulcan 7R satellite imagery overlays and MBTiles from a .usr or .gpx route file."
     )
     parser.add_argument(
         "input_file",
