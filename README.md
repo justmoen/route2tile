@@ -31,6 +31,12 @@ python vulcan7r_route_atlas.py ~/Downloads/WaypointsRoutesTracks.usr
 Use `--max-zoom N` to choose the highest Web Mercator zoom used for imagery. It
 defaults to 18. For example, `--max-zoom 17` uses Zoom 17 imagery for all five
 IMC resolutions.
+Use `--open-water-buffer-nm N` and `--coastal-buffer-nm N` to set the corridor
+widths in nautical miles. They default to 0.5 nm in open water and 1.5 nm near
+coast. For example, `--open-water-buffer-nm 1 --coastal-buffer-nm 2` widens both
+corridors.
+By default, the script builds only the MBTiles output. Add `--process-at5` to also
+launch the five IMC resolution builds and consolidate their AT5 files.
 
 At the configured maximum Web Zoom, the script fetches each candidate land or reef
 tile from all configured satellite sources concurrently. It keeps the highest-scoring image for
@@ -46,16 +52,14 @@ When `0. Process ALL routes/tracks` is selected, each route is built as a separa
 atlas. Its corridor, GeoTIFF output folder, and `M=<route name>_<unique hash>` Atlas
 Description are handled independently.
 
-All five IMC runs use the same maximum-zoom GeoTIFF set, while their IMC resolutions
-remain 8, 4, 2, 1, and 0.5. The same set feeds the MBTiles export, which builds
-overviews down to Web Zoom 14 (or the configured maximum if it is lower). Project
-and AT5 files are targeted to `~/Downloads`. For safe parallel IMC runs, the shared
+The maximum-zoom GeoTIFF set feeds the MBTiles export, which builds overviews down
+to Web Zoom 14 (or the configured maximum if it is lower). MBTiles are targeted to
+`~/Downloads`. With `--process-at5`, the same GeoTIFF set feeds five separate
+Insight Map Creator instances using IMC resolutions 8, 4, 2, 1, and 0.5. The shared
 input is copied to a separate Wineskin folder for each instance.
-For each processed route, the script opens five separate Insight Map Creator
-instances using IMC resolutions 8, 4, 2, 1, and 0.5.
-It starts each build before launching the next instance, so the builds run
-concurrently. Each run uses its own zoom/resolution output folder and atlas
-description. For each minimum and maximum field, the macro selects 0.5 with the
+In AT5 mode, the script starts each build before launching the next instance, so
+the builds run concurrently. Each run uses its own zoom/resolution output folder
+and atlas description. For each minimum and maximum field, the macro selects 0.5 with the
 original `0` keystroke, then presses Up 0, 1, 2, 3, or 4 times for target
 resolutions 0.5, 1, 2, 4, or 8.
 After all five outputs become bound, the script waits 10 seconds, closes the IMC

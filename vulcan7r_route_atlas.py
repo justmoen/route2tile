@@ -49,8 +49,8 @@ IMC_RESOLUTIONS = (
     (18, "0.5"),
 )
 AT5_OUTPUT_DIR = os.path.expanduser("~/Downloads")
-OPEN_WATER_BUFFER_NM = 0.5  # Narrow corridor in deep open water
-COASTAL_BUFFER_NM = 1.5  # Wider corridor when near land or reefs
+DEFAULT_OPEN_WATER_BUFFER_NM = 0.5  # Narrow corridor in deep open water
+DEFAULT_COASTAL_BUFFER_NM = 1.5  # Wider corridor near land or reefs
 
 TILE_SOURCES = {
     "Esri_World_Imagery": (
@@ -410,7 +410,9 @@ def select_route_interactively(choices):
         print("Invalid choice. Please enter a valid number from the list.")
 
 
-def build_adaptive_corridor(file_path):
+def build_adaptive_corridor(
+    file_path, open_water_buffer_nm, coastal_buffer_nm
+):
     if file_path.lower().endswith(".usr"):
         print(f"Parsing routes directly from {file_path}...")
         choices = parse_usr_routes_native(file_path)
@@ -455,7 +457,7 @@ def build_adaptive_corridor(file_path):
             )
 
             near_coast = has_land_or_obstacle(probe_img)
-            radius_nm = COASTAL_BUFFER_NM if near_coast else OPEN_WATER_BUFFER_NM
+            radius_nm = coastal_buffer_nm if near_coast else open_water_buffer_nm
             buffered_segments.append(sub_line_m.buffer(radius_nm * 1852.0))
 
     return (
@@ -1147,7 +1149,7 @@ def close_imc_instances(instance_count):
 # ==============================================================================
 # MAIN EXECUTION
 # ==============================================================================
-def build_route_corridor(route_line):
+def build_route_corridor(route_line, open_water_buffer_nm, coastal_buffer_nm):
     to_meters = Transformer.from_crs("EPSG:4326", "EPSG:3857", always_xy=True).transform
     to_wgs84 = Transformer.from_crs("EPSG:3857", "EPSG:4326", always_xy=True).transform
     segment_length_m = 3704.0
@@ -1172,7 +1174,7 @@ def build_route_corridor(route_line):
             "Esri_World_Imagery",
         )
         near_coast = has_land_or_obstacle(probe_img)
-        radius_nm = COASTAL_BUFFER_NM if near_coast else OPEN_WATER_BUFFER_NM
+        radius_nm = coastal_buffer_nm if near_coast else open_water_buffer_nm
         buffered_segments.append(sub_line_m.buffer(radius_nm * 1852.0))
 
     return transform(to_wgs84, unary_union(buffered_segments))
@@ -1255,7 +1257,9 @@ def download_route_tiles(corridor_poly, zoom_level, out_dir):
     return kept_count
 
 
-def process_route_atlas(corridor_poly, chosen_name, input_path, max_zoom):
+def process_route_atlas(
+    corridor_poly, chosen_name, input_path, max_zoom, process_at5_files
+):
     dynamic_atlas_name = make_atlas_description(chosen_name, input_path)
     print(f"\nIMC Atlas Description: {dynamic_atlas_name}")
     print(f"Using Web Zoom {max_zoom} imagery for every IMC resolution.")
@@ -1267,11 +1271,6 @@ def process_route_atlas(corridor_poly, chosen_name, input_path, max_zoom):
     if kept_count == 0:
         print("No land or reef tiles detected along this route; skipping IMC and MBTiles build.")
         return
-
-    zoom_input_dirs = {
-        zoom_level: source_zoom_dir
-        for zoom_level, _ in IMC_RESOLUTIONS
-    }
 
     os.makedirs(AT5_OUTPUT_DIR, exist_ok=True)
     safe_mbtiles_name = re.sub(
@@ -1286,6 +1285,14 @@ def process_route_atlas(corridor_poly, chosen_name, input_path, max_zoom):
         min_zoom=min(MBTILES_MIN_ZOOM, max_zoom),
     )
 
+    if not process_at5_files:
+        print("Skipping IMC/AT5 processing; use --process-at5 to enable it.")
+        return
+
+    zoom_input_dirs = {
+        zoom_level: source_zoom_dir
+        for zoom_level, _ in IMC_RESOLUTIONS
+    }
     builds_started = automate_imc_in_wine(
         WINE_IMC_PATH, zoom_input_dirs, dynamic_atlas_name, IMC_RESOLUTIONS
     )
@@ -1309,9 +1316,34 @@ def main():
         default=DEFAULT_MAX_ZOOM,
         help=f"Highest Web Mercator zoom used for imagery (0-{MAX_WEB_MERCATOR_ZOOM}, default: {DEFAULT_MAX_ZOOM})",
     )
+    parser.add_argument(
+        "--open-water-buffer-nm",
+        "--open-water-buffer",
+        dest="open_water_buffer_nm",
+        type=float,
+        default=DEFAULT_OPEN_WATER_BUFFER_NM,
+        help=f"Route corridor buffer in open water, nautical miles (default: {DEFAULT_OPEN_WATER_BUFFER_NM})",
+    )
+    parser.add_argument(
+        "--coastal-buffer-nm",
+        "--coastal-buffer",
+        dest="coastal_buffer_nm",
+        type=float,
+        default=DEFAULT_COASTAL_BUFFER_NM,
+        help=f"Route corridor buffer near land, nautical miles (default: {DEFAULT_COASTAL_BUFFER_NM})",
+    )
+    parser.add_argument(
+        "--process-at5",
+        action="store_true",
+        help="Also launch Insight Map Creator and build/consolidate AT5 output",
+    )
     args = parser.parse_args()
     if not 0 <= args.max_zoom <= MAX_WEB_MERCATOR_ZOOM:
         parser.error(f"--max-zoom must be between 0 and {MAX_WEB_MERCATOR_ZOOM}")
+    if not math.isfinite(args.open_water_buffer_nm) or args.open_water_buffer_nm < 0:
+        parser.error("--open-water-buffer-nm must be a finite, non-negative number")
+    if not math.isfinite(args.coastal_buffer_nm) or args.coastal_buffer_nm < 0:
+        parser.error("--coastal-buffer-nm must be a finite, non-negative number")
     input_path = os.path.expanduser(args.input_file)
 
     if not os.path.exists(input_path):
@@ -1321,12 +1353,26 @@ def main():
     os.makedirs(TILE_CACHE_DIR, exist_ok=True)
     os.makedirs(WINNER_CACHE_DIR, exist_ok=True)
 
-    _, _, chosen_name, route_choices = build_adaptive_corridor(input_path)
+    _, _, chosen_name, route_choices = build_adaptive_corridor(
+        input_path,
+        args.open_water_buffer_nm,
+        args.coastal_buffer_nm,
+    )
 
     for index, (route_label, route_line, _) in enumerate(route_choices, start=1):
         print(f"\n=== Processing route {index}/{len(route_choices)}: {route_label} ===")
-        corridor_poly = build_route_corridor(route_line)
-        process_route_atlas(corridor_poly, route_label, input_path, args.max_zoom)
+        corridor_poly = build_route_corridor(
+            route_line,
+            args.open_water_buffer_nm,
+            args.coastal_buffer_nm,
+        )
+        process_route_atlas(
+            corridor_poly,
+            route_label,
+            input_path,
+            args.max_zoom,
+            args.process_at5,
+        )
 
 
 if __name__ == "__main__":
