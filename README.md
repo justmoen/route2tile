@@ -28,10 +28,15 @@ Run the scripts with the virtual environment interpreter:
 python vulcan7r_route_atlas.py ~/Downloads/WaypointsRoutesTracks.usr
 ```
 
-At zoom 16, the script fetches every candidate land or reef tile from all configured
-satellite sources concurrently. It keeps the highest-scoring image for each tile, so
-the result can mix Esri, Google, and Bing imagery along the route. Uniform deep-water
-tiles are skipped. Winning tiles are cached separately for reuse on later runs.
+Use `--max-zoom N` to choose the highest Web Mercator zoom used for imagery. It
+defaults to 18. For example, `--max-zoom 17` uses Zoom 17 imagery for all five
+IMC resolutions.
+
+At the configured maximum Web Zoom, the script fetches each candidate land or reef
+tile from all configured satellite sources concurrently. It keeps the highest-scoring image for
+each tile, so the result can mix Esri, Google, and Bing imagery along the route.
+Uniform deep-water tiles are skipped. Winning tiles are cached separately for reuse
+on later runs.
 Progress includes an estimated time remaining based on the rolling average of the most
 recent uncached tile downloads.
 The Insight Map Creator Atlas Description is set to `M=<route name>_<unique hash>`,
@@ -41,12 +46,13 @@ When `0. Process ALL routes/tracks` is selected, each route is built as a separa
 atlas. Its corridor, GeoTIFF output folder, and `M=<route name>_<unique hash>` Atlas
 Description are handled independently.
 
-Atlas output is configured for zoom levels 16, 17, and 18, with project and AT5 files
-targeted to `~/Downloads`.
-IMC GeoTIFF input is staged in `~/route2tile_shared/imc_input_geotiffs`, which is
-accessible to macOS and mirrored into the Wineskin `C:\imc_input_geotiffs` folder.
+All five IMC runs use the same maximum-zoom GeoTIFF set, while their IMC resolutions
+remain 8, 4, 2, 1, and 0.5. The same set feeds the MBTiles export, which builds
+overviews down to Web Zoom 14 (or the configured maximum if it is lower). Project
+and AT5 files are targeted to `~/Downloads`. For safe parallel IMC runs, the shared
+input is copied to a separate Wineskin folder for each instance.
 For each processed route, the script opens five separate Insight Map Creator
-instances for Web Zoom 14 through 18, using IMC resolutions 8, 4, 2, 1, and 0.5.
+instances using IMC resolutions 8, 4, 2, 1, and 0.5.
 It starts each build before launching the next instance, so the builds run
 concurrently. Each run uses its own zoom/resolution output folder and atlas
 description. For each minimum and maximum field, the macro selects 0.5 with the

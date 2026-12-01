@@ -38,8 +38,9 @@ WINE_IMC_PATH = os.path.expanduser(
     "~/Applications/Wineskin/Insight Map Creator.app"
 )
 
-TARGET_ZOOM = 16  # Ideal detail-to-size balance for Vulcan 7R (800x480)
-ATLAS_ZOOM_LEVELS = (14, 15, 16, 17, 18)
+DEFAULT_MAX_ZOOM = 18
+MAX_WEB_MERCATOR_ZOOM = 22
+MBTILES_MIN_ZOOM = 14
 IMC_RESOLUTIONS = (
     (14, "8"),
     (15, "4"),
@@ -595,10 +596,10 @@ def restore_cached_tile(tile, out_dir):
     return None
 
 
-def cache_winner(source_name, tile):
+def cache_winner(source_name, tile, out_dir):
     base_name = f"tile_{tile.z}_{tile.x}_{tile.y}"
-    source_tif = os.path.join(OUTPUT_DIR, base_name + ".tif")
-    source_tfw = os.path.join(OUTPUT_DIR, base_name + ".tfw")
+    source_tif = os.path.join(out_dir, base_name + ".tif")
+    source_tfw = os.path.join(out_dir, base_name + ".tfw")
     cached_tif, cached_tfw = winner_cache_paths(source_name, tile)
 
     os.makedirs(os.path.dirname(cached_tif), exist_ok=True)
@@ -795,27 +796,29 @@ def check_keystroke_permission():
     return False
 
 
-def sync_shared_imc_folder(mac_input_dir):
-    os.makedirs(SHARED_IMC_DIR, exist_ok=True)
+def sync_shared_imc_folder(mac_input_dir, zoom_level):
+    shared_zoom_dir = os.path.join(SHARED_IMC_DIR, f"zoom_{zoom_level}")
+    os.makedirs(shared_zoom_dir, exist_ok=True)
 
-    for filename in os.listdir(SHARED_IMC_DIR):
+    for filename in os.listdir(shared_zoom_dir):
         if filename.lower().endswith((".tif", ".tfw")):
-            os.remove(os.path.join(SHARED_IMC_DIR, filename))
+            os.remove(os.path.join(shared_zoom_dir, filename))
 
     copied = 0
     for filename in os.listdir(mac_input_dir):
         if filename.lower().endswith((".tif", ".tfw")):
             shutil.copy2(
                 os.path.join(mac_input_dir, filename),
-                os.path.join(SHARED_IMC_DIR, filename),
+                os.path.join(shared_zoom_dir, filename),
             )
             copied += 1
 
-    os.chmod(SHARED_IMC_DIR, 0o755)
-    print(f"Shared IMC folder: {SHARED_IMC_DIR} ({copied} files)")
+    os.chmod(shared_zoom_dir, 0o755)
+    print(f"Shared IMC folder: {shared_zoom_dir} ({copied} files)")
+    return shared_zoom_dir
 
 
-def automate_imc_in_wine(imc_exe_path, mac_input_dir, atlas_name):
+def automate_imc_in_wine(imc_exe_path, zoom_input_dirs, atlas_name, imc_resolutions):
     if not os.path.exists(imc_exe_path):
         print(f"IMC not found at: {imc_exe_path}")
         return False
@@ -824,8 +827,7 @@ def automate_imc_in_wine(imc_exe_path, mac_input_dir, atlas_name):
         print("IMC was not launched because macOS denied keystroke access.")
         return False
 
-    sync_shared_imc_folder(mac_input_dir)
-    wine_input_path = to_wine_z_path(SHARED_IMC_DIR)
+    wineskin_prefix = None
     if imc_exe_path.lower().endswith(".app"):
         wineskin_prefix = os.path.join(
             imc_exe_path,
@@ -834,41 +836,36 @@ def automate_imc_in_wine(imc_exe_path, mac_input_dir, atlas_name):
             "prefix",
             "drive_c",
         )
-        wineskin_root = os.path.dirname(wineskin_prefix)
-        dosdevices_dir = os.path.join(wineskin_root, "dosdevices")
-        shared_drive = os.path.join(dosdevices_dir, "m:")
-        os.makedirs(dosdevices_dir, exist_ok=True)
-        if os.path.lexists(shared_drive):
-            if os.path.islink(shared_drive) or os.path.isfile(shared_drive):
-                os.unlink(shared_drive)
-            else:
-                raise IsADirectoryError(f"Cannot replace Wine drive mapping: {shared_drive}")
-        os.symlink(SHARED_IMC_DIR, shared_drive)
-
-        prefix_input_dir = os.path.join(wineskin_prefix, "imc_input_geotiffs")
-        os.makedirs(prefix_input_dir, exist_ok=True)
-
-        for filename in os.listdir(prefix_input_dir):
-            if filename.lower().endswith((".tif", ".tfw")):
-                os.remove(os.path.join(prefix_input_dir, filename))
-        for filename in os.listdir(SHARED_IMC_DIR):
-            if filename.lower().endswith((".tif", ".tfw")):
-                shutil.copy2(
-                    os.path.join(SHARED_IMC_DIR, filename),
-                    os.path.join(prefix_input_dir, filename),
-                )
-
-        wine_input_path = "M:\\"
-
-    wine_input_path = escape_applescript_string(wine_input_path)
     os.makedirs(AT5_OUTPUT_DIR, exist_ok=True)
     print(
-        f"Launching {len(IMC_RESOLUTIONS)} separate IMC builds "
-        f"for zoom/resolution pairs {', '.join(f'{zoom}/{resolution}' for zoom, resolution in IMC_RESOLUTIONS)}."
+        f"Launching {len(imc_resolutions)} separate IMC builds "
+        f"for zoom/resolution pairs {', '.join(f'{zoom}/{resolution}' for zoom, resolution in imc_resolutions)}."
     )
     builds_started = 0
 
-    for zoom_level, resolution in IMC_RESOLUTIONS:
+    for zoom_level, resolution in imc_resolutions:
+        shared_zoom_dir = sync_shared_imc_folder(
+            zoom_input_dirs[zoom_level], zoom_level
+        )
+        if wineskin_prefix:
+            prefix_input_dir = os.path.join(
+                wineskin_prefix, f"imc_input_geotiffs_z{zoom_level}"
+            )
+            os.makedirs(prefix_input_dir, exist_ok=True)
+            for filename in os.listdir(prefix_input_dir):
+                if filename.lower().endswith((".tif", ".tfw")):
+                    os.remove(os.path.join(prefix_input_dir, filename))
+            for filename in os.listdir(shared_zoom_dir):
+                if filename.lower().endswith((".tif", ".tfw")):
+                    shutil.copy2(
+                        os.path.join(shared_zoom_dir, filename),
+                        os.path.join(prefix_input_dir, filename),
+                    )
+            wine_input_path = f"C:/imc_input_geotiffs_z{zoom_level}/"
+        else:
+            wine_input_path = to_wine_z_path(shared_zoom_dir)
+        wine_input_path = escape_applescript_string(wine_input_path)
+
         resolution_folder = resolution.replace(".", "p")
         fallback_up_steps = {"0.5": 0, "1": 1, "2": 2, "4": 3, "8": 4}[resolution]
         resolution_atlas_name = escape_applescript_string(
@@ -935,14 +932,14 @@ def automate_imc_in_wine(imc_exe_path, mac_input_dir, atlas_name):
         key code 53
         delay 0.6
 
-        -- Add C:/imc_input_geotiffs/ as the source folder.
+        -- Add this resolution's matching Web Zoom GeoTIFF folder as the source.
         keystroke tab
         keystroke tab
         keystroke tab
         delay 0.2
         keystroke space
         delay 0.8
-        keystroke "C:/imc_input_geotiffs/"
+        keystroke "{wine_input_path}"
         delay 0.4
         key down option
         keystroke "c"
@@ -988,17 +985,17 @@ def automate_imc_in_wine(imc_exe_path, mac_input_dir, atlas_name):
             print("  Privacy & Security -> Automation -> System Events")
             print("Then fully quit and reopen the terminal app.")
 
-    return builds_started == len(IMC_RESOLUTIONS)
+    return builds_started == len(imc_resolutions)
 
 
-def wait_and_merge_imc_outputs(atlas_name, poll_seconds=30):
+def wait_and_merge_imc_outputs(atlas_name, imc_resolutions, poll_seconds=30):
     """Wait for all IMC jobs to bind, combine their AT5 files, and name the result."""
     expected_outputs = {
         zoom: os.path.join(
             AT5_OUTPUT_DIR,
             f"IMC_Zoom_{zoom}_Resolution_{resolution.replace('.', 'p')}",
         )
-        for zoom, resolution in IMC_RESOLUTIONS
+        for zoom, resolution in imc_resolutions
     }
     bound_dirs = {}
     last_states = {}
@@ -1035,7 +1032,7 @@ def wait_and_merge_imc_outputs(atlas_name, poll_seconds=30):
 
     print("All BoundAT5s folders found; waiting 10 seconds before closing IMC.")
     time.sleep(10)
-    close_imc_instances()
+    close_imc_instances(len(imc_resolutions))
 
     staging_dir = os.path.join(AT5_OUTPUT_DIR, "BoundAT5s")
     final_folder_name = re.sub(r"^M=", "", atlas_name)
@@ -1084,12 +1081,12 @@ def wait_and_merge_imc_outputs(atlas_name, poll_seconds=30):
     print(f"Consolidated IMC AT5 output: {final_dir}")
 
 
-def close_imc_instances():
+def close_imc_instances(instance_count):
     """Close each visible IMC window and discard its save prompt."""
     applescript = f'''
     tell application "System Events"
         set closedCount to 0
-        repeat with closeAttempt from 1 to {max(5, len(IMC_RESOLUTIONS) * 2)}
+        repeat with closeAttempt from 1 to {max(5, instance_count * 2)}
             set targetProcess to missing value
             set targetWindow to missing value
             repeat with p in (every process whose background only is false)
@@ -1181,24 +1178,24 @@ def build_route_corridor(route_line):
     return transform(to_wgs84, unary_union(buffered_segments))
 
 
-def process_route_atlas(corridor_poly, chosen_name, input_path):
-    dynamic_atlas_name = make_atlas_description(chosen_name, input_path)
-    print(f"\nIMC Atlas Description: {dynamic_atlas_name}")
-    print(f"IMC target zoom levels: {', '.join(map(str, ATLAS_ZOOM_LEVELS))}")
-
-    for f in os.listdir(OUTPUT_DIR):
-        if f.endswith((".tif", ".tfw")):
-            os.remove(os.path.join(OUTPUT_DIR, f))
+def download_route_tiles(corridor_poly, zoom_level, out_dir):
+    os.makedirs(out_dir, exist_ok=True)
+    for filename in os.listdir(out_dir):
+        if filename.lower().endswith((".tif", ".tfw")):
+            os.remove(os.path.join(out_dir, filename))
 
     minx, miny, maxx, maxy = corridor_poly.bounds
     candidate_tiles = list(
-        mercantile.tiles(minx, miny, maxx, maxy, zooms=[TARGET_ZOOM])
+        mercantile.tiles(minx, miny, maxx, maxy, zooms=[zoom_level])
     )
     intersecting_tiles = [
-        t for t in candidate_tiles
-        if corridor_poly.intersects(box(*mercantile.bounds(t)))
+        tile for tile in candidate_tiles
+        if corridor_poly.intersects(box(*mercantile.bounds(tile)))
     ]
-    print(f"Scanning {len(intersecting_tiles)} candidate tiles in corridor...")
+    print(
+        f"\nZoom {zoom_level}: scanning {len(intersecting_tiles)} "
+        "candidate tiles in corridor..."
+    )
 
     kept_count = 0
     skipped_water = 0
@@ -1206,14 +1203,14 @@ def process_route_atlas(corridor_poly, chosen_name, input_path):
     source_counts = {source_name: 0 for source_name in TILE_SOURCES}
     uncached_tile_times = deque(maxlen=20)
 
-    for processed_count, t in enumerate(intersecting_tiles, start=1):
+    for processed_count, tile in enumerate(intersecting_tiles, start=1):
         remaining_count = len(intersecting_tiles) - processed_count
         remaining_percent = (
             (remaining_count / len(intersecting_tiles) * 100.0)
             if intersecting_tiles else 0.0
         )
 
-        cached_source_name = restore_cached_tile(t, OUTPUT_DIR)
+        cached_source_name = restore_cached_tile(tile, out_dir)
         if cached_source_name == "__skipped__":
             skipped_water += 1
         elif cached_source_name is not None:
@@ -1222,13 +1219,13 @@ def process_route_atlas(corridor_poly, chosen_name, input_path):
             source_counts[cached_source_name] += 1
         else:
             uncached_start = time.monotonic()
-            winner_source_name, winner_img, _ = select_best_source_for_tile(t)
+            winner_source_name, winner_img, _ = select_best_source_for_tile(tile)
             if winner_source_name is None:
                 skipped_water += 1
-                cache_skipped_tile(t)
+                cache_skipped_tile(tile)
             else:
-                save_geotiff_for_imc(winner_img, t, OUTPUT_DIR)
-                cache_winner(winner_source_name, t)
+                save_geotiff_for_imc(winner_img, tile, out_dir)
+                cache_winner(winner_source_name, tile, out_dir)
                 kept_count += 1
                 source_counts[winner_source_name] += 1
             uncached_tile_times.append(time.monotonic() - uncached_start)
@@ -1243,40 +1240,57 @@ def process_route_atlas(corridor_poly, chosen_name, input_path):
             if average_tile_seconds is not None else None
         )
         print(
-            f"\r  Processed {processed_count}/{len(intersecting_tiles)} files "
-            f"({remaining_percent:.1f}% remaining) - ETA: {eta_text}",
+            f"\r  Zoom {zoom_level}: {processed_count}/{len(intersecting_tiles)} "
+            f"tiles ({remaining_percent:.1f}% remaining) - ETA: {eta_text}",
             end="",
             flush=True,
         )
 
-    print("\n\nTile Processing Summary:")
-    print(f"  - Kept {kept_count} land/reef GeoTIFF tiles in: {OUTPUT_DIR}")
+    print(f"\nZoom {zoom_level} tile summary:")
+    print(f"  - Kept {kept_count} land/reef GeoTIFF tiles in: {out_dir}")
     print(f"  - Restored {cached_winner_count} winner tiles from cache.")
     print(f"  - Skipped {skipped_water} open-water tiles.")
-    print("  - Winning source per tile:")
     for source_name, count in source_counts.items():
         print(f"      {source_name}: {count}")
+    return kept_count
 
-    if kept_count > 0:
-        os.makedirs(AT5_OUTPUT_DIR, exist_ok=True)
-        safe_mbtiles_name = re.sub(
-            r"[^A-Za-z0-9_.-]+", "_", dynamic_atlas_name.replace("M=", "")
-        )
-        mbtiles_path = os.path.join(AT5_OUTPUT_DIR, f"{safe_mbtiles_name}.mbtiles")
-        export_mbtiles_parallel(
-            OUTPUT_DIR,
-            mbtiles_path,
-            dynamic_atlas_name,
-            base_zoom=TARGET_ZOOM,
-            min_zoom=min(ATLAS_ZOOM_LEVELS),
-        )
-        builds_started = automate_imc_in_wine(
-            WINE_IMC_PATH, OUTPUT_DIR, dynamic_atlas_name
-        )
-        if builds_started:
-            wait_and_merge_imc_outputs(dynamic_atlas_name)
-    else:
+
+def process_route_atlas(corridor_poly, chosen_name, input_path, max_zoom):
+    dynamic_atlas_name = make_atlas_description(chosen_name, input_path)
+    print(f"\nIMC Atlas Description: {dynamic_atlas_name}")
+    print(f"Using Web Zoom {max_zoom} imagery for every IMC resolution.")
+
+    source_zoom_dir = os.path.join(OUTPUT_DIR, f"zoom_{max_zoom}")
+    kept_count = download_route_tiles(
+        corridor_poly, max_zoom, source_zoom_dir
+    )
+    if kept_count == 0:
         print("No land or reef tiles detected along this route; skipping IMC and MBTiles build.")
+        return
+
+    zoom_input_dirs = {
+        zoom_level: source_zoom_dir
+        for zoom_level, _ in IMC_RESOLUTIONS
+    }
+
+    os.makedirs(AT5_OUTPUT_DIR, exist_ok=True)
+    safe_mbtiles_name = re.sub(
+        r"[^A-Za-z0-9_.-]+", "_", dynamic_atlas_name.replace("M=", "")
+    )
+    mbtiles_path = os.path.join(AT5_OUTPUT_DIR, f"{safe_mbtiles_name}.mbtiles")
+    export_mbtiles_parallel(
+        source_zoom_dir,
+        mbtiles_path,
+        dynamic_atlas_name,
+        base_zoom=max_zoom,
+        min_zoom=min(MBTILES_MIN_ZOOM, max_zoom),
+    )
+
+    builds_started = automate_imc_in_wine(
+        WINE_IMC_PATH, zoom_input_dirs, dynamic_atlas_name, IMC_RESOLUTIONS
+    )
+    if builds_started:
+        wait_and_merge_imc_outputs(dynamic_atlas_name, IMC_RESOLUTIONS)
 
 
 def main():
@@ -1289,7 +1303,15 @@ def main():
         default=DEFAULT_INPUT_FILE_PATH,
         help="Path to the input .usr or .gpx file (default: WaypointsRoutesTracks.usr)",
     )
+    parser.add_argument(
+        "--max-zoom",
+        type=int,
+        default=DEFAULT_MAX_ZOOM,
+        help=f"Highest Web Mercator zoom used for imagery (0-{MAX_WEB_MERCATOR_ZOOM}, default: {DEFAULT_MAX_ZOOM})",
+    )
     args = parser.parse_args()
+    if not 0 <= args.max_zoom <= MAX_WEB_MERCATOR_ZOOM:
+        parser.error(f"--max-zoom must be between 0 and {MAX_WEB_MERCATOR_ZOOM}")
     input_path = os.path.expanduser(args.input_file)
 
     if not os.path.exists(input_path):
@@ -1304,7 +1326,7 @@ def main():
     for index, (route_label, route_line, _) in enumerate(route_choices, start=1):
         print(f"\n=== Processing route {index}/{len(route_choices)}: {route_label} ===")
         corridor_poly = build_route_corridor(route_line)
-        process_route_atlas(corridor_poly, route_label, input_path)
+        process_route_atlas(corridor_poly, route_label, input_path, args.max_zoom)
 
 
 if __name__ == "__main__":
