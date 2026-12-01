@@ -1,5 +1,6 @@
 import argparse
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import filecmp
 import hashlib
 import json
@@ -59,6 +60,7 @@ TILE_SOURCES = {
     "Allen Coral Atlas": "https://tiles.allencoralatlas.org/tiles/{z}/{x}/{y}.jpg",
     "Sentinel-2 Cloudless": "https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless-2019_3857/default/g/{z}/{y}/{x}.jpg",
 }
+SOURCE_FETCH_POOL = ThreadPoolExecutor(max_workers=len(TILE_SOURCES))
 
 HEADERS = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)"}
 
@@ -468,10 +470,23 @@ def build_adaptive_corridor(file_path):
 # ==============================================================================
 def select_best_source_for_tile(tile):
     """Compare every configured source for one tile and return its best image and name."""
-    scored_sources = []
+    futures = {
+        SOURCE_FETCH_POOL.submit(
+            fetch_tile_image, source_url, tile.x, tile.y, tile.z, source_name
+        ): source_name
+        for source_name, source_url in TILE_SOURCES.items()
+    }
+    source_images = {}
+    for future in as_completed(futures):
+        source_name = futures[future]
+        try:
+            source_images[source_name] = future.result()
+        except Exception:
+            source_images[source_name] = None
 
-    for source_name, source_url in TILE_SOURCES.items():
-        img = fetch_tile_image(source_url, tile.x, tile.y, tile.z, source_name)
+    scored_sources = []
+    for source_name in TILE_SOURCES:
+        img = source_images.get(source_name)
         if img is None or not has_land_or_obstacle(img):
             continue
 

@@ -28,10 +28,10 @@ Run the scripts with the virtual environment interpreter:
 python vulcan7r_route_atlas.py ~/Downloads/WaypointsRoutesTracks.usr
 ```
 
-At zoom 16, the script evaluates every candidate land or reef tile across all configured
-satellite sources. It keeps the highest-scoring image for that individual tile, so the
-result can mix Esri, Google, and Bing imagery along the route. Uniform deep-water tiles
-are skipped. Winning tiles are cached separately for reuse on later runs.
+At zoom 16, the script fetches every candidate land or reef tile from all configured
+satellite sources concurrently. It keeps the highest-scoring image for each tile, so
+the result can mix Esri, Google, and Bing imagery along the route. Uniform deep-water
+tiles are skipped. Winning tiles are cached separately for reuse on later runs.
 Progress includes an estimated time remaining based on the rolling average of the most
 recent uncached tile downloads.
 The Insight Map Creator Atlas Description is set to `M=<route name>_<unique hash>`,
